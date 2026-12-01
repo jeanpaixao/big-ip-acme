@@ -31,6 +31,18 @@ ROCKETCHAT_WEBHOOK_URL="${ROCKETCHAT_WEBHOOK_URL:-}"
 ROCKETCHAT_CHANNEL="${ROCKETCHAT_CHANNEL:-}"
 ROCKETCHAT_USERNAME="${ROCKETCHAT_USERNAME:-bigip-acme}"
 
+# Política TLS dos profiles acme_*_ssl (PQC + somente TLS 1.2/1.3).
+# A fonte da verdade é o bloco de configuração do bigip-acme.sh, que exporta
+# estas variáveis; os valores abaixo são só fallback. BIGIP_LEGACY_TLS_PROFILES
+# NÃO tem fallback de propósito: sem ela não dá para saber quais profiles são
+# exceção, então o hook se recusa a aplicar/criar com a política (fail-safe).
+TLS_CIPHER_GROUP="${BIGIP_TLS_CIPHER_GROUP:-pqc_group_v2}"
+TLS_OPTIONS_STANDARD="${BIGIP_TLS_OPTIONS_STANDARD:-dont-insert-empty-fragments no-dtlsv1.2 no-ssl no-tlsv1 no-tlsv1.1}"
+TLS_OPTIONS_LEGACY="${BIGIP_TLS_OPTIONS_LEGACY:-dont-insert-empty-fragments no-dtlsv1.2 no-ssl}"
+TLS_PARENT_PROFILE="clientssl"
+TLS_LIST_PROPS="cipher-group ciphers defaults-from options sni-default"
+TLS_POLICY_CHANGED=false
+
 CURRENT_DOMAIN=""
 CURRENT_HOOK=""
 NOTIFIED_ERROR=false
@@ -165,6 +177,184 @@ cert_deploy_drifted() {
 }
 
 # =============================================================================
+# POLÍTICA TLS — padrão PQC / TLS 1.2+1.3 para os profiles acme_*_ssl
+#
+#   Padrão : cipher-group pqc_group_v2, ciphers none, sni-default false,
+#            options { dont-insert-empty-fragments no-dtlsv1.2 no-ssl no-tlsv1 no-tlsv1.1 }
+#   Exceção: profiles em BIGIP_LEGACY_TLS_PROFILES — mesmo cipher-group, mas
+#            options { dont-insert-empty-fragments no-dtlsv1.2 no-ssl } (TLS 1.0/1.1)
+#   defaults-from clientssl é só verificado (não corrigido automaticamente:
+#   trocar o pai faz o profile re-herdar todos os atributos não definidos).
+#
+#   Só atua em profiles <prefixo>_*_ssl — nunca em clientssl-default-sni nem
+#   em qualquer outro profile do BIG-IP.
+# =============================================================================
+tls_policy_ready() {
+    [[ -n "${BIGIP_LEGACY_TLS_PROFILES+x}" ]]
+}
+
+tls_is_managed_profile() {
+    local base="${1##*/}"
+    [[ "${base}" == "${OBJECT_PREFIX}_"*"_ssl" ]] && [[ "${base}" != "clientssl-default-sni" ]]
+}
+
+tls_is_legacy_profile() {
+    local base="${1##*/}" p
+    for p in ${BIGIP_LEGACY_TLS_PROFILES:-}; do
+        [[ "${p##*/}" == "${base}" ]] && return 0
+    done
+    return 1
+}
+
+tls_expected_options() {
+    if tls_is_legacy_profile "${1}"; then
+        echo "${TLS_OPTIONS_LEGACY}"
+    else
+        echo "${TLS_OPTIONS_STANDARD}"
+    fi
+}
+
+# Normaliza uma lista de options (o tmsh não garante a ordem) para comparação
+tls_norm_set() {
+    tr ' ' '\n' <<< "${1}" | sed '/^$/d' | sort -u | tr '\n' ' ' | sed 's/ $//'
+}
+
+# Avalia uma linha "one-line" do tmsh:
+#   ltm profile client-ssl <nome> { cipher-group X ciphers Y defaults-from Z options { ... } sni-default W }
+# Preenche TLS_DIFF (atributos corrigíveis fora do padrão; vazio = conforme),
+# TLS_WARN (divergências só reportadas) e TLS_CUR (valores atuais, para log).
+tls_eval_line() {
+    local line="${1}"
+    local name opts grp ciphers sni parent expected
+    name=$(awk '{print $4}' <<< "${line}")
+    opts=$(sed -n 's/.* options { \([^}]*\) }.*/\1/p' <<< "${line}")
+    if [[ -z "${opts}" ]]; then
+        opts=$(sed -n 's/.* options \([^ {]*\).*/\1/p' <<< "${line}")   # ex.: "options none"
+    fi
+    grp=$(sed -n 's/.* cipher-group \([^ ]*\).*/\1/p' <<< "${line}")
+    ciphers=$(sed -n 's/.* ciphers \("[^"]*"\|[^ ]*\).*/\1/p' <<< "${line}")
+    sni=$(sed -n 's/.* sni-default \([^ ]*\).*/\1/p' <<< "${line}")
+    parent=$(sed -n 's/.* defaults-from \([^ ]*\).*/\1/p' <<< "${line}")
+    expected=$(tls_expected_options "${name}")
+
+    TLS_CUR="options { ${opts} } cipher-group ${grp:-?} ciphers ${ciphers:-?} sni-default ${sni:-?} defaults-from ${parent:-?}"
+    TLS_DIFF=""
+    TLS_WARN=""
+    if [[ "$(tls_norm_set "${opts}")" != "$(tls_norm_set "${expected}")" ]]; then TLS_DIFF+=" options"; fi
+    if [[ "${grp##*/}" != "${TLS_CIPHER_GROUP##*/}" ]]; then TLS_DIFF+=" cipher-group"; fi
+    if [[ "${ciphers}" != "none" ]]; then TLS_DIFF+=" ciphers"; fi
+    if [[ "${sni}" != "false" ]]; then TLS_DIFF+=" sni-default"; fi
+    if [[ "${parent##*/}" != "${TLS_PARENT_PROFILE}" ]]; then TLS_WARN="defaults-from=${parent:-?} (esperado ${TLS_PARENT_PROFILE})"; fi
+    TLS_DIFF="${TLS_DIFF# }"
+}
+
+# tls_policy_apply PROFILE [check|fix]
+#   Confere options/cipher-group/ciphers/sni-default do profile e, em modo fix,
+#   corrige com UM modify (nunca delete/create). Toda correção é logada como
+#   DRIFT e notificada — indica que alguém/algo mudou o profile fora do padrão.
+#   Retorno: 0 = conforme ou corrigido; 1 = divergente (check) ou falha.
+tls_policy_apply() {
+    local profile="${1}" mode="${2:-fix}"
+
+    if ! tls_is_managed_profile "${profile}"; then
+        log "  AVISO: '${profile}' não é um profile ${OBJECT_PREFIX}_*_ssl — política TLS não aplicada."
+        return 0
+    fi
+    if ! tls_policy_ready; then
+        log "  AVISO: BIGIP_LEGACY_TLS_PROFILES não definida (hook chamado fora do bigip-acme.sh atualizado?) — política TLS não verificada em '${profile}'."
+        return 1
+    fi
+
+    local line
+    line=$("${TMSH}" list ltm profile client-ssl "${profile}" ${TLS_LIST_PROPS} one-line 2>/dev/null || true)
+    if [[ -z "${line}" ]]; then
+        log "  AVISO: profile '${profile}' não encontrado ao verificar a política TLS."
+        return 1
+    fi
+
+    tls_eval_line "${line}"
+    if [[ -n "${TLS_WARN}" ]]; then
+        log "  AVISO: '${profile}': ${TLS_WARN} — não corrigido automaticamente, revise manualmente."
+    fi
+    if [[ -z "${TLS_DIFF}" ]]; then
+        return 0
+    fi
+
+    log "  DRIFT TLS em '${profile}': fora do padrão [${TLS_DIFF}] — atual: ${TLS_CUR}"
+    if [[ "${mode}" != "fix" ]]; then
+        return 1
+    fi
+
+    local expected
+    expected=$(tls_expected_options "${profile}")
+    # shellcheck disable=SC2086  # options precisa ser expandido em palavras
+    if "${TMSH}" modify ltm profile client-ssl "${profile}" cipher-group "/${PARTITION}/${TLS_CIPHER_GROUP}" ciphers none options { ${expected} } sni-default false; then
+        TLS_POLICY_CHANGED=true
+        log "  CORRIGIDO: '${profile}' → cipher-group ${TLS_CIPHER_GROUP} ciphers none options { ${expected} } sni-default false"
+        notify_rocketchat "⚠️ *bigip-acme*: drift TLS corrigido em *${profile##*/}* (divergia em: ${TLS_DIFF})." "warning"
+        return 0
+    fi
+    log "  ERRO: falha ao corrigir a política TLS de '${profile}'."
+    return 1
+}
+
+# tls_check — modo verificação (somente leitura), chamado por "bigip-acme.sh --check".
+# Lista cada profile <prefixo>_*_ssl em one-line e aponta os fora do padrão/exceção.
+# Retorno: 0 = todos conformes; 1 = há divergências; 2 = erro.
+tls_check() {
+    trap - ERR
+    set +e
+
+    if ! tls_policy_ready; then
+        echo "ERRO: BIGIP_LEGACY_TLS_PROFILES não definida — rode via 'bigip-acme.sh --check'."
+        return 2
+    fi
+
+    local out
+    if ! out=$("${TMSH}" list ltm profile client-ssl ${TLS_LIST_PROPS} one-line 2>&1); then
+        echo "ERRO: falha ao listar profiles client-ssl: ${out}"
+        return 2
+    fi
+
+    local total=0 bad=0 warn=0 line name kind seen=" "
+    while IFS= read -r line; do
+        [[ "${line}" == "ltm profile client-ssl "* ]] || continue
+        name=$(awk '{print $4}' <<< "${line}")
+        tls_is_managed_profile "${name}" || continue
+        total=$((total + 1))
+        seen+="${name##*/} "
+        kind="padrão"
+        tls_is_legacy_profile "${name}" && kind="exceção legado"
+
+        tls_eval_line "${line}"
+        echo "${line}"
+        if [[ -n "${TLS_DIFF}" ]]; then
+            bad=$((bad + 1))
+            echo "    >>> FORA DO PADRÃO (${kind}) — divergem: ${TLS_DIFF}"
+            echo "        esperado: cipher-group ${TLS_CIPHER_GROUP} ciphers none options { $(tls_expected_options "${name}") } sni-default false"
+        else
+            echo "    OK (${kind})"
+        fi
+        if [[ -n "${TLS_WARN}" ]]; then
+            warn=$((warn + 1))
+            echo "    AVISO: ${TLS_WARN}"
+        fi
+    done <<< "${out}"
+
+    local p
+    for p in ${BIGIP_LEGACY_TLS_PROFILES}; do
+        if [[ "${seen}" != *" ${p##*/} "* ]]; then
+            echo "AVISO: '${p}' está em LEGACY_TLS_PROFILES mas não existe — remova-o da lista se o legado já foi migrado."
+        fi
+    done
+
+    echo ""
+    echo "Resumo: ${total} profile(s) ${OBJECT_PREFIX}_*_ssl | conformes: $((total - bad)) | fora do padrão: ${bad} | avisos: ${warn}"
+    [[ ${bad} -eq 0 ]] && return 0
+    return 1
+}
+
+# =============================================================================
 # deploy_challenge DOMAIN TOKEN_FILENAME KEY_AUTH
 #   Chamado para cada domínio antes da verificação ACME.
 #   Insere o token no Data Group para que a iRule responda ao challenge.
@@ -263,6 +453,22 @@ deploy_cert() {
         return 1
     fi
 
+    # Política TLS: sem a lista de exceções ou sem o cipher group PQC, aborta
+    # ANTES de tocar no BIG-IP — nunca cria profile caindo para ciphers DEFAULT.
+    local tls_err=""
+    if ! tls_policy_ready; then
+        tls_err="BIGIP_LEGACY_TLS_PROFILES não definida (atualize o bigip-acme.sh junto com o hook)"
+    elif ! "${TMSH}" list ltm cipher group "/${PARTITION}/${TLS_CIPHER_GROUP}" &>/dev/null; then
+        tls_err="cipher group /${PARTITION}/${TLS_CIPHER_GROUP} não existe no BIG-IP"
+    fi
+    if [[ -n "${tls_err}" ]]; then
+        log "ERRO: ${tls_err}. Deploy de '${domain}' abortado sem alterar o BIG-IP."
+        record_result "ERROR" "${event}" "${domain}" "${tls_err}"
+        NOTIFIED_ERROR=true
+        notify_rocketchat "❌ *bigip-acme*: deploy de *${domain}* abortado — ${tls_err}." "danger"
+        return 1
+    fi
+
     log "  Instalando chave privada (${key_obj})..."
     tmsh_cmd install sys crypto key "${key_obj}" from-local-file "${keyfile}"
 
@@ -279,27 +485,33 @@ deploy_cert() {
     # Guarda os objetos da versão anterior (se houver) para limpeza após o cutover
     local profile_dump old_cert old_key old_chain
     profile_dump=$("${TMSH}" list ltm profile client-ssl "${ssl_profile}" 2>/dev/null || true)
-    old_cert=$(printf '%s\n' "${profile_dump}" | awk '$1=="cert"{print $2}')
-    old_key=$(printf '%s\n' "${profile_dump}" | awk '$1=="key"{print $2}')
-    old_chain=$(printf '%s\n' "${profile_dump}" | awk '$1=="chain"{print $2}')
+    # "exit" no 1º match: cert/key/chain podem aparecer tanto no bloco
+    # cert-key-chain quanto como atributo legado de nível superior.
+    old_cert=$(printf '%s\n' "${profile_dump}" | awk '$1=="cert"{print $2; exit}')
+    old_key=$(printf '%s\n' "${profile_dump}" | awk '$1=="key"{print $2; exit}')
+    old_chain=$(printf '%s\n' "${profile_dump}" | awk '$1=="chain"{print $2; exit}')
 
-    local chain_arg=""
-    ${has_chain} && chain_arg="chain ${chain_obj}"
+    local -a ckc=(cert "${cert_obj}" key "${key_obj}")
+    ${has_chain} && ckc+=(chain "${chain_obj}")
 
     if [[ -n "${profile_dump}" ]]; then
-        log "  Atualizando perfil SSL client '${cert_name}_ssl' → versão ${timestamp}..."
-        "${TMSH}" modify ltm profile client-ssl "${ssl_profile}" \
-            cert "${cert_obj}" \
-            key "${key_obj}" \
-            ${chain_arg}
+        # Renovação: altera SOMENTE o cert-key-chain. options, ciphers,
+        # cipher-group, defaults-from e sni-default não são enviados.
+        log "  Atualizando cert-key-chain do perfil '${cert_name}_ssl' → versão ${timestamp}..."
+        "${TMSH}" modify ltm profile client-ssl "${ssl_profile}" cert-key-chain replace-all-with { default { "${ckc[@]}" } }
     else
-        log "  Criando perfil SSL client '${cert_name}_ssl'..."
-        "${TMSH}" create ltm profile client-ssl "${ssl_profile}" \
-            defaults-from clientssl \
-            cert "${cert_obj}" \
-            key "${key_obj}" \
-            ${chain_arg}
+        # Criação: já nasce no padrão PQC / TLS 1.2+1.3 (ou na exceção legado)
+        local new_opts
+        new_opts=$(tls_expected_options "${ssl_profile}")
+        log "  Criando perfil SSL client '${cert_name}_ssl' (cipher-group ${TLS_CIPHER_GROUP}, options { ${new_opts} })..."
+        # shellcheck disable=SC2086  # options precisa ser expandido em palavras
+        "${TMSH}" create ltm profile client-ssl "${ssl_profile}" defaults-from "${TLS_PARENT_PROFILE}" cert-key-chain add { default { "${ckc[@]}" } } cipher-group "/${PARTITION}/${TLS_CIPHER_GROUP}" ciphers none options { ${new_opts} } sni-default false
     fi
+
+    # Idempotência: confere options/cipher-group/ciphers/sni-default e corrige
+    # com modify se algo divergir (loga DRIFT). Não derruba o deploy do cert.
+    local tls_ok=true
+    tls_policy_apply "${ssl_profile}" fix || tls_ok=false
 
     # -------------------------------------------------------------------------
     # Associar perfil SSL aos VSes HTTPS (se --vs-https foi passado)
@@ -330,7 +542,12 @@ deploy_cert() {
         tmsh_cmd delete sys crypto cert "${old_chain}" 2>/dev/null || true
     fi
 
-    record_result "OK" "${event}" "${domain}" "instalado como versão ${timestamp}"
+    if ${tls_ok}; then
+        record_result "OK" "${event}" "${domain}" "instalado como versão ${timestamp}"
+    else
+        record_result "ERROR" "${event}" "${domain}" "cert instalado (versão ${timestamp}), mas a política TLS do profile não pôde ser confirmada/corrigida"
+        notify_rocketchat "❌ *bigip-acme*: cert de *${domain}* instalado, mas o profile *${ssl_profile##*/}* está fora do padrão TLS e não foi corrigido. Rode: bigip-acme.sh --check" "danger"
+    fi
 
     log "deploy_cert: concluído para '${domain}'."
     log "  -> Cert :  ${cert_obj}"
@@ -422,13 +639,17 @@ unchanged_cert() {
 
     # Cert já correto no BIG-IP, mas um VS HTTPS pode ter sido adicionado ao
     # _vs_https depois do último deploy — associa o perfil onde estiver faltando.
-    if [[ -n "${BIGIP_HTTPS_VS:-}" ]] && "${TMSH}" list ltm profile client-ssl "${ssl_profile}" &>/dev/null; then
-        SSL_PROFILE_ATTACHED=false
-        local vs
-        for vs in ${BIGIP_HTTPS_VS}; do
-            attach_ssl_profile_to_vs "${vs}" "${ssl_profile}" || true
-        done
-        if ${SSL_PROFILE_ATTACHED}; then
+    # Também confere a política TLS do profile (drift manual é corrigido aqui).
+    SSL_PROFILE_ATTACHED=false
+    if "${TMSH}" list ltm profile client-ssl "${ssl_profile}" &>/dev/null; then
+        if [[ -n "${BIGIP_HTTPS_VS:-}" ]]; then
+            local vs
+            for vs in ${BIGIP_HTTPS_VS}; do
+                attach_ssl_profile_to_vs "${vs}" "${ssl_profile}" || true
+            done
+        fi
+        tls_policy_apply "${ssl_profile}" fix || true
+        if ${SSL_PROFILE_ATTACHED} || ${TLS_POLICY_CHANGED}; then
             log "  Salvando configuração (tmsh save sys config)..."
             tmsh_cmd save sys config
         fi
@@ -505,6 +726,7 @@ main() {
         request_failure)    request_failure "$@" ;;
         startup_hook)       startup_hook ;;
         exit_hook)          exit_hook "$@" ;;
+        tls_check)          tls_check || exit $? ;;   # usado por bigip-acme.sh --check
         *)
             log "Hook desconhecido: '${hook}' (args: $*) — ignorando."
             ;;

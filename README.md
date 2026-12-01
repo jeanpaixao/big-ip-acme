@@ -17,6 +17,7 @@ Testado em: **BIG-IP v17.5.x**
 - [Monitoramento automático (Watch)](#monitoramento-automático-watch)
 - [Notificações (Rocket.Chat)](#notificações-rocketchat)
 - [Detecção de drift (BIG-IP fora de sincronia)](#detecção-de-drift-big-ip-fora-de-sincronia)
+- [Política TLS (PQC + TLS 1.2/1.3)](#política-tls-pqc--tls-1213)
 - [Renovação manual](#renovação-manual)
 - [Remoção de domínios](#remoção-de-domínios)
 - [Estrutura de arquivos](#estrutura-de-arquivos)
@@ -393,6 +394,40 @@ O dehydrated decide se renova um certificado com base **só no arquivo local** (
 Para evitar isso, sempre que o dehydrated considera um certificado "ainda válido" (`unchanged_cert`), o hook consulta o **fingerprint SHA-256 do certificado que o profile SSL client está usando de fato no BIG-IP** (`tmsh list sys crypto cert`) e compara com o certificado local. Só reimplanta se houver divergência real — domínios já corretos não são tocados, mesmo que o hook nunca tenha rodado essa checagem antes para eles.
 
 Cada versão de certificado é instalada com nome **versionado** (sufixo `-<timestamp>`) em vez de sobrescrever o objeto em uso pelo profile — o BIG-IP não garante consistência ao sobrescrever key/cert que já estão vinculados a um profile ativo, o que antes causava o erro `key and certificate do not match`. O cutover do profile só troca para a nova versão depois que os objetos novos já foram instalados com sucesso; a versão anterior só é removida depois do `tmsh save sys config` confirmar o cutover.
+
+---
+
+## Política TLS (PQC + TLS 1.2/1.3)
+
+Todos os profiles `acme_*_ssl` seguem um padrão fixo, configurado no topo do `bigip-acme.sh`:
+
+| Atributo | Padrão | Exceção (`LEGACY_TLS_PROFILES`) |
+| --- | --- | --- |
+| `cipher-group` | `pqc_group_v2` | `pqc_group_v2` |
+| `ciphers` | `none` | `none` |
+| `options` | `{ dont-insert-empty-fragments no-dtlsv1.2 no-ssl no-tlsv1 no-tlsv1.1 }` | `{ dont-insert-empty-fragments no-dtlsv1.2 no-ssl }` (mantém TLS 1.0/1.1) |
+| `defaults-from` | `clientssl` | `clientssl` |
+| `sni-default` | `false` | `false` |
+
+- **Criação**: o profile já nasce com o padrão (ou com a exceção, se o nome estiver em `LEGACY_TLS_PROFILES`).
+- **Renovação**: altera **somente** o `cert-key-chain` (`modify ... cert-key-chain replace-all-with { ... }`); nunca envia options/ciphers/cipher-group/defaults-from.
+- **Drift**: depois de cada criação/renovação, e também nos domínios inalterados, o hook confere options/cipher-group/ciphers/sni-default e corrige com `modify` se algo divergir. Cada correção é logada como `DRIFT TLS` e notificada. Um `defaults-from` diferente é só reportado, sem correção automática.
+- O script **não cria nem altera** `pqc_rule_v2`/`pqc_group_v2`. Se o cipher group não existir, a renovação aborta com erro, em vez de usar `ciphers DEFAULT`. Se `X25519MLKEM768` vier antes de `X25519` nos dh-groups, o script loga um aviso (bug F5 ID 2064505).
+- `clientssl-default-sni` e qualquer outro profile fora do padrão `acme_*_ssl` nunca são tocados.
+
+Para migrar o legado, remova o nome de `LEGACY_TLS_PROFILES`. Na próxima execução, o profile é corrigido para o padrão e a correção aparece no log como drift.
+
+Verificação (somente leitura; exit 0 = tudo conforme, 1 = há divergências, 2 = erro):
+
+```bash
+/shared/acme/bigip-acme.sh --check
+```
+
+---
+
+## Falha na emissão de um domínio
+
+Se a emissão de um certificado falhar (challenge inválido, erro da CA), nada é implantado para aquele domínio e o script segue para o próximo (`dehydrated --keep-going`). A falha é notificada e entra no resumo. Na execução seguinte, o domínio é tentado de novo.
 
 ---
 

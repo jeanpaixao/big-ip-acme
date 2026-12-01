@@ -18,7 +18,10 @@
 #   --setup-cron         Agenda a renovação diária às 03:00 via iCall periodic
 #                        handler (sobrevive a upgrades/reboots — fica salvo em
 #                        sys config, diferente de um crontab tradicional)
-#   --vs <nome>          VS HTTP (porta 80) que receberá a iRule de challenge.
+#   --check              Verifica (somente leitura) se os profiles acme_*_ssl
+#                        seguem a política TLS PQC (ou a exceção legado).
+#                        Exit 0 = conformes, 1 = há divergências, 2 = erro
+#   --vs <nome>         VS HTTP (porta 80) que receberá a iRule de challenge.
 #                        Pode ser repetido para múltiplos VSes.
 #   --vs-https <nome>    VS HTTPS para o qual criar o Data Group de domínios.
 #                        Pode ser repetido. O Data Group criado é:
@@ -84,6 +87,23 @@ PARTITION="Common"
 
 # Prefixo dos objetos criados pelo script no BIG-IP
 OBJECT_PREFIX="acme"
+
+# Política TLS dos profiles client-ssl acme_*_ssl (PQC + somente TLS 1.2/1.3).
+# O script NÃO cria nem altera o cipher group/rule — eles precisam existir:
+#   ltm cipher rule pqc_rule_v2 { cipher DEFAULT dh-groups X25519:P256:P384:X25519MLKEM768 signature-algorithms DEFAULT }
+#   ltm cipher group pqc_group_v2 { allow { pqc_rule_v2 } }
+# A ordem dos dh-groups (X25519 antes de X25519MLKEM768) é proposital — evita o
+# bug F5 ID 2064505 (handshake TLS 1.2 falha com o grupo híbrido primeiro).
+# Se o cipher group não existir, a renovação aborta (não cai para ciphers DEFAULT).
+TLS_CIPHER_GROUP="pqc_group_v2"
+TLS_CIPHER_RULE="pqc_rule_v2"
+TLS_OPTIONS_STANDARD="dont-insert-empty-fragments no-dtlsv1.2 no-ssl no-tlsv1 no-tlsv1.1"
+TLS_OPTIONS_LEGACY="dont-insert-empty-fragments no-dtlsv1.2 no-ssl"
+
+# Profiles que mantêm TLS 1.0/1.1 temporariamente (integradores legados).
+# Mesmo cipher group PQC, mas com TLS_OPTIONS_LEGACY. Separados por espaço.
+# Quando o legado for migrado, basta remover o nome daqui.
+LEGACY_TLS_PROFILES="acme_wsdetran_pb_gov_br_ssl"
 
 # =============================================================================
 # CONSTANTES
@@ -185,6 +205,63 @@ send_run_summary() {
         "$(date '+%Y-%m-%d %H:%M:%S')" "${renewed}" "${unchanged}" "${err}" "${total}")
 
     notify_rocketchat "${summary}" "${color}"
+}
+
+# =============================================================================
+# POLÍTICA TLS — pré-checagem e exportação para o hook
+# =============================================================================
+
+# Repassa a política TLS ao bigip-hook.sh (que cria/renova/corrige os profiles)
+export_tls_policy_env() {
+    export BIGIP_PARTITION="${PARTITION}"
+    export BIGIP_OBJECT_PREFIX="${OBJECT_PREFIX}"
+    export BIGIP_TLS_CIPHER_GROUP="${TLS_CIPHER_GROUP}"
+    export BIGIP_TLS_OPTIONS_STANDARD="${TLS_OPTIONS_STANDARD}"
+    export BIGIP_TLS_OPTIONS_LEGACY="${TLS_OPTIONS_LEGACY}"
+    export BIGIP_LEGACY_TLS_PROFILES="${LEGACY_TLS_PROFILES}"
+}
+
+# Um hook antigo ignoraria silenciosamente a política TLS — exige a versão nova
+require_tls_hook() {
+    [[ -f "${HOOK_SCRIPT}" ]] || die "Hook não encontrado em ${HOOK_SCRIPT}."
+    grep -q 'tls_policy_apply' "${HOOK_SCRIPT}" || die "${HOOK_SCRIPT} está desatualizado (sem suporte à política TLS PQC). Copie o bigip-hook.sh novo para ${ACME_DIR}/ antes de continuar."
+}
+
+# Confere os objetos de cipher (somente leitura — nunca cria nem altera).
+# Retorno: 0 = ok; 1 = cipher group ausente (fatal).
+tls_preflight() {
+    local grp="/${PARTITION}/${TLS_CIPHER_GROUP}"
+    local rule="/${PARTITION}/${TLS_CIPHER_RULE}"
+
+    if ! "${TMSH}" list ltm cipher group "${grp}" &>/dev/null; then
+        log "ERRO: cipher group '${grp}' não existe. O script não o cria e não usa ciphers DEFAULT como alternativa."
+        log "  Crie manualmente: tmsh create ltm cipher rule ${TLS_CIPHER_RULE} cipher DEFAULT dh-groups X25519:P256:P384:X25519MLKEM768 signature-algorithms DEFAULT"
+        log "  e depois:         tmsh create ltm cipher group ${TLS_CIPHER_GROUP} allow add { ${TLS_CIPHER_RULE} }"
+        return 1
+    fi
+
+    local dh
+    dh=$("${TMSH}" list ltm cipher rule "${rule}" dh-groups 2>/dev/null | awk '$1=="dh-groups"{print $2; exit}' || true)
+    if [[ -z "${dh}" ]]; then
+        log "AVISO: não foi possível ler dh-groups de '${rule}' — ordem X25519/X25519MLKEM768 não conferida."
+        return 0
+    fi
+
+    local -a groups=()
+    IFS=':' read -ra groups <<< "${dh}"
+    local i pos_x=-1 pos_h=-1
+    for i in "${!groups[@]}"; do
+        case "${groups[$i]}" in
+            X25519)         pos_x=${i} ;;
+            X25519MLKEM768) pos_h=${i} ;;
+        esac
+    done
+    if (( pos_h < 0 )); then
+        log "AVISO: '${rule}' não inclui X25519MLKEM768 (dh-groups ${dh}) — PQC não será negociado."
+    elif (( pos_x < 0 || pos_h < pos_x )); then
+        log "AVISO: '${rule}' tem X25519MLKEM768 antes de X25519 (dh-groups ${dh}) — risco do bug F5 ID 2064505 em TLS 1.2. O script não altera esse objeto; corrija manualmente."
+    fi
+    return 0
 }
 
 check_deps() {
@@ -359,12 +436,10 @@ setup_domain_dg() {
     log "  Data Group '${dg_name}' criado."
     log ""
     log "  Adicione domínios com tmsh:"
-    log "    tmsh modify ltm data-group internal ${full_dg} \\"
-    log "        records add { \"dominio.com.br\" { data \"\" } }"
+    log "    tmsh modify ltm data-group internal ${full_dg} records add { \"dominio.com.br\" { data \"\" } }"
     log ""
     log "  Para SANs (múltiplos domínios no mesmo cert), separe por espaço na chave:"
-    log "    tmsh modify ltm data-group internal ${full_dg} \\"
-    log "        records add { \"dominio.com.br www.dominio.com.br\" { data \"\" } }"
+    log "    tmsh modify ltm data-group internal ${full_dg} records add { \"dominio.com.br www.dominio.com.br\" { data \"\" } }"
 }
 
 # =============================================================================
@@ -780,13 +855,14 @@ process_domain_dg() {
 
     log "--- Processando '${dg}' → VS HTTPS: ${https_vs} (${domain_count} linha(s)) ---"
 
+    # --keep-going: se a emissão de um domínio falhar, o dehydrated não implanta
+    # nada para ele (deploy_cert só é chamado após emissão bem-sucedida) e segue
+    # para o próximo domínio. Nesse caso ele termina com exit != 0 — o "|| rc"
+    # evita que isso derrube a execução e pule os Data Groups seguintes.
     export BIGIP_HTTPS_VS="${https_vs}"
-    "${DEHYDRATED}" \
-        --config "${DEHYDRATED_CONF}" \
-        --cron \
-        --domains-txt "${tmp_domains}" \
-        --hook "${HOOK_SCRIPT}" \
-        --no-lock
+    local rc=0
+    "${DEHYDRATED}" --config "${DEHYDRATED_CONF}" --cron --keep-going --domains-txt "${tmp_domains}" --hook "${HOOK_SCRIPT}" --no-lock || rc=$?
+    [[ ${rc} -ne 0 ]] && log "AVISO: um ou mais domínios de '${dg}' não foram emitidos (exit ${rc}) — nada foi implantado para eles."
 
     rm -f "${tmp_domains}"
 }
@@ -802,6 +878,10 @@ cmd_renew() {
     export ROCKETCHAT_WEBHOOK_URL ROCKETCHAT_CHANNEL ROCKETCHAT_USERNAME
 
     [[ -x "${DEHYDRATED}" ]] || die "dehydrated não encontrado. Execute: ${0} --setup"
+
+    require_tls_hook
+    tls_preflight || die "Política TLS: cipher group '/${PARTITION}/${TLS_CIPHER_GROUP}' ausente. Renovação abortada sem alterar nenhum profile."
+    export_tls_policy_env
 
     # Registrar conta se necessário
     if ! "${DEHYDRATED}" --config "${DEHYDRATED_CONF}" --account 2>/dev/null | grep -q 'account'; then
@@ -846,8 +926,30 @@ cmd_renew() {
         process_domain_dg "${dg}"
     done
 
+    # Persiste tudo (renovações + correções de drift); o config sync para o
+    # par HA é automático.
+    log "Salvando configuração (tmsh save sys config)..."
+    tmsh_cmd save sys config
+
     log "=== Renovação concluída ==="
     send_run_summary
+}
+
+# =============================================================================
+# CHECK — verificação somente leitura da política TLS dos profiles acme_*_ssl
+# =============================================================================
+cmd_check() {
+    log "=== Verificação da política TLS dos profiles ${OBJECT_PREFIX}_*_ssl ==="
+    require_tls_hook
+    export_tls_policy_env
+
+    local rc=0 hook_rc=0
+    tls_preflight || rc=2
+    log "Exceções (TLS 1.0/1.1 liberados): ${LEGACY_TLS_PROFILES:-nenhuma}"
+    echo ""
+    bash "${HOOK_SCRIPT}" tls_check || hook_rc=$?
+    (( hook_rc > rc )) && rc=${hook_rc}
+    exit ${rc}
 }
 
 # =============================================================================
@@ -869,6 +971,7 @@ main() {
             --setup)        cmd="setup"; shift ;;
             --setup-watch)  cmd="setup-watch"; shift ;;
             --setup-cron)   cmd="setup-cron"; shift ;;
+            --check)        cmd="check"; shift ;;
             --vs)           [[ -z "${2:-}" ]] && die "--vs requer argumento"; ARG_VS_LIST+=("${2}"); shift 2 ;;
             --vs=*)         ARG_VS_LIST+=("${1#--vs=}"); shift ;;
             --vs-https)     [[ -z "${2:-}" ]] && die "--vs-https requer argumento"; ARG_HTTPS_VS_LIST+=("${2}"); shift 2 ;;
@@ -885,6 +988,7 @@ main() {
         setup)       cmd_setup ;;
         setup-watch) cmd_setup_watch ;;
         setup-cron)  cmd_setup_cron ;;
+        check)       cmd_check ;;
         renew)       cmd_renew ;;
     esac
 }
