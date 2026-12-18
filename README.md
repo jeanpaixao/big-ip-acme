@@ -22,6 +22,7 @@ Testado em: **BIG-IP v17.5.x**
 - [Remoção de domínios](#remoção-de-domínios)
 - [Estrutura de arquivos](#estrutura-de-arquivos)
 - [Objetos criados no BIG-IP](#objetos-criados-no-big-ip)
+- [Certificados para clusters Kubernetes (bigip-gdns)](#certificados-para-clusters-kubernetes-bigip-gdns)
 - [Referência de comandos](#referência-de-comandos)
 - [Resolução de problemas](#resolução-de-problemas)
 
@@ -524,6 +525,40 @@ O perfil SSL é associado automaticamente ao VS HTTPS informado no Data Group (`
 | iCall handler (watch) | `acme_dg_watch_handler` |
 | iCall script (cron) | `acme_renew_scheduler` |
 | iCall handler (cron) | `acme_renew_handler` |
+
+---
+
+## Certificados para clusters Kubernetes (bigip-gdns)
+
+O `bigip-gdns.sh` é um componente **adicional** e independente do fluxo acima. Ele não altera nada do `bigip-acme.sh`.
+
+Cada cluster Kubernetes tem um IP/VS dedicado, com o pool do cluster como pool padrão. O script não mexe em roteamento: só garante o certificado de cada host do cluster cujo DNS, no [Gestor DNS](https://dominios.pb.gov.br), aponta para o VS. A ordem é esta:
+
+1. Se o VS já tem um certificado que cobre o host (manual ou acme), nada é feito.
+2. Se o painel do Gestor DNS tem um certificado válido que cobre o host, ele é implantado. O curinga é o preferido.
+3. Senão, é implantado o certificado do Secret TLS do Ingress, obtido pela ingress-cert-api do cluster.
+4. Senão, o script só avisa.
+
+Os certificados são implantados como profiles PQC associados ao VS. Instalação, configuração e detalhes completos estão em [GDNS.md](GDNS.md).
+
+### Exemplo: cluster de homologação no `vs_138_185_34_29`
+
+Em `/shared/acme/.env`, o mesmo do bigip-acme, ponha uma linha por cluster no formato `VS(es)|URL da ingress-cert-api|X-API-Key`:
+
+```bash
+GDNS_API=https://dominios.pb.gov.br/api/v1
+GDNS_TOKEN=gdns_xxxxxxxx_yyyyyyyy
+GDNS_CLUSTER_HML="/Common/vs_138_185_34_29|https://ingress-cert-api.codata.rke.codatahml.pb.gov.br|<chave-hml>"
+```
+
+Depois:
+
+```bash
+/shared/acme/bigip-gdns.sh --check-api   # valida o token do Gestor DNS e a API de cada cluster
+/shared/acme/bigip-gdns.sh --dry-run     # mostra o que mudaria, sem alterar nada
+/shared/acme/bigip-gdns.sh               # executa
+/shared/acme/bigip-gdns.sh --setup-cron  # agenda (padrão: a cada 1h)
+```
 
 ---
 
