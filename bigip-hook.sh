@@ -219,7 +219,20 @@ tls_norm_set() {
     tr ' ' '\n' <<< "${1}" | sed '/^$/d' | sort -u | tr '\n' ' ' | sed 's/ $//'
 }
 
-# Avalia uma linha "one-line" do tmsh:
+# Lista TLS_LIST_PROPS de um profile client-ssl (ou de todos, sem argumento),
+# um profile por linha. O tmsh não aceita "one-line" junto com nomes de
+# propriedade, então lista em blocos e junta cada bloco numa linha.
+# Em falha imprime a mensagem do tmsh e retorna 1.
+tls_list_props() {
+    local out
+    # shellcheck disable=SC2086  # TLS_LIST_PROPS precisa ser expandido em palavras
+    out=$("${TMSH}" list ltm profile client-ssl "$@" ${TLS_LIST_PROPS} 2>&1) || { echo "${out}"; return 1; }
+    awk '/^ltm profile client-ssl /{ buf = $0; next }
+         buf != "" { buf = buf " " $0
+                     if ($0 == "}") { gsub(/[ \t]+/, " ", buf); print buf; buf = "" } }' <<< "${out}"
+}
+
+# Avalia uma linha de tls_list_props:
 #   ltm profile client-ssl <nome> { cipher-group X ciphers Y defaults-from Z options { ... } sni-default W }
 # Preenche TLS_DIFF (atributos corrigíveis fora do padrão; vazio = conforme),
 # TLS_WARN (divergências só reportadas) e TLS_CUR (valores atuais, para log).
@@ -266,9 +279,8 @@ tls_policy_apply() {
     fi
 
     local line
-    line=$("${TMSH}" list ltm profile client-ssl "${profile}" ${TLS_LIST_PROPS} one-line 2>/dev/null || true)
-    if [[ -z "${line}" ]]; then
-        log "  AVISO: profile '${profile}' não encontrado ao verificar a política TLS."
+    if ! line=$(tls_list_props "${profile}") || [[ -z "${line}" ]]; then
+        log "  AVISO: não foi possível ler o profile '${profile}' para verificar a política TLS: ${line:-saída vazia}"
         return 1
     fi
 
@@ -299,7 +311,7 @@ tls_policy_apply() {
 }
 
 # tls_check — modo verificação (somente leitura), chamado por "bigip-acme.sh --check".
-# Lista cada profile <prefixo>_*_ssl em one-line e aponta os fora do padrão/exceção.
+# Lista cada profile <prefixo>_*_ssl (uma linha por profile) e aponta os fora do padrão/exceção.
 # Retorno: 0 = todos conformes; 1 = há divergências; 2 = erro.
 tls_check() {
     trap - ERR
@@ -311,7 +323,7 @@ tls_check() {
     fi
 
     local out
-    if ! out=$("${TMSH}" list ltm profile client-ssl ${TLS_LIST_PROPS} one-line 2>&1); then
+    if ! out=$(tls_list_props); then
         echo "ERRO: falha ao listar profiles client-ssl: ${out}"
         return 2
     fi
